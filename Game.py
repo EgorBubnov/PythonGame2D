@@ -7,6 +7,7 @@
 
 import sys
 import os
+import math
 import pygame
 
 if sys.platform == "win32":
@@ -39,6 +40,7 @@ COLOR_FALLBACK_ONA = (200, 90, 130)
 
 game_data = {
     "selected_char": None,
+    "selected_sprite_raw": None,
 }
 
 
@@ -98,6 +100,53 @@ def render_text_outlined(font, text, color, outline_color=COLOR_BLACK, outline_p
 
     result.blit(base, (outline_px, outline_px))
     return result
+
+
+def wrap_text(text, font, max_width):
+    """Разбивает текст на строки по словам так, чтобы каждая строка помещалась в max_width."""
+    words = text.split(" ")
+    lines = []
+    current = ""
+    for word in words:
+        candidate = f"{current} {word}".strip()
+        if font.size(candidate)[0] <= max_width:
+            current = candidate
+        else:
+            if current:
+                lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines
+
+
+# 7x6 пиксельная маска сердца, используется и для HUD-иконки, и для сердечек на уровне
+HEART_PATTERN = [
+    ".##.##.",
+    "#######",
+    "#######",
+    ".#####.",
+    "..###..",
+    "...#...",
+]
+
+
+def draw_pixel_heart(surface, top_left, color, pixel_size=2):
+    x0, y0 = top_left
+    for row, line in enumerate(HEART_PATTERN):
+        for col, ch in enumerate(line):
+            if ch == "#":
+                rect = pygame.Rect(
+                    x0 + col * pixel_size,
+                    y0 + row * pixel_size,
+                    pixel_size,
+                    pixel_size,
+                )
+                pygame.draw.rect(surface, color, rect)
+
+
+def heart_size(pixel_size=2):
+    return len(HEART_PATTERN[0]) * pixel_size, len(HEART_PATTERN) * pixel_size
 
 
 class Button:
@@ -187,6 +236,11 @@ class CharSelectState(BaseState):
         sprite_ya = strip_white_background(sprite_ya)
         sprite_ona = strip_white_background(sprite_ona)
 
+        # Полноразмерные версии без фона храним отдельно —
+        # Level1 возьмёт их из game_data и отмасштабирует под хитбокс игрока
+        self._raw_ya = sprite_ya
+        self._raw_ona = sprite_ona
+
         box_size = (72, 96)
         self.sprite_ya = scale_to_fit(sprite_ya, box_size)
         self.sprite_ona = scale_to_fit(sprite_ona, box_size)
@@ -212,6 +266,7 @@ class CharSelectState(BaseState):
 
     def _select_character(self, name):
         game_data["selected_char"] = name
+        game_data["selected_sprite_raw"] = self._raw_ya if name == "Егор" else self._raw_ona
         self.game.change_state("LEVEL_1")
 
     def update(self, dt):
@@ -251,7 +306,288 @@ class CharSelectState(BaseState):
         surface.blit(label_surf, label_rect)
 
 
+HEART_COLOR = (230, 50, 70)
+HEART_BOB_SPEED = 3.0
+HEART_BOB_AMPLITUDE = 3
+
+
+class Heart:
+    def __init__(self, x, y):
+        self.base_x = x
+        self.base_y = y
+        self.collected = False
+        self.time = 0.0
+        self.pixel_size = 2
+        w, h = heart_size(self.pixel_size)
+        # rect для коллизии остаётся статичным — покачивание чисто визуальное
+        self.rect = pygame.Rect(x - w // 2, y - h // 2, w, h)
+
+    def update(self, dt):
+        self.time += dt
+
+    def draw(self, surface, camera_x):
+        if self.collected:
+            return
+        bob = math.sin(self.time * HEART_BOB_SPEED) * HEART_BOB_AMPLITUDE
+        top_left = (self.rect.x - camera_x, self.rect.y + bob)
+        draw_pixel_heart(surface, top_left, HEART_COLOR, self.pixel_size)
+
+
+PLAYER_WIDTH, PLAYER_HEIGHT = 16, 24
+MOVE_SPEED = 100
+GRAVITY = 650
+JUMP_SPEED = -230
+MAX_FALL_SPEED = 400
+
+
+class Player:
+    def __init__(self, x, y, sprite):
+        self.start_x = x
+        self.start_y = y
+        self.rect = pygame.Rect(x, y, PLAYER_WIDTH, PLAYER_HEIGHT)
+        self.vx = 0.0
+        self.vy = 0.0
+        self.on_ground = False
+        self.facing_left = False
+
+        fitted = scale_to_fit(sprite, (PLAYER_WIDTH, PLAYER_HEIGHT))
+        self.sprite = fitted
+        self.sprite_flipped = pygame.transform.flip(fitted, True, False)
+
+    def respawn(self):
+        self.rect.x = self.start_x
+        self.rect.y = self.start_y
+        self.vx = 0.0
+        self.vy = 0.0
+
+    def update(self, dt, keys, platforms, level_width, level_height):
+        self.vx = 0.0
+        if keys[pygame.K_LEFT] or keys[pygame.K_a]:
+            self.vx = -MOVE_SPEED
+            self.facing_left = True
+        if keys[pygame.K_RIGHT] or keys[pygame.K_d]:
+            self.vx = MOVE_SPEED
+            self.facing_left = False
+
+        if (keys[pygame.K_SPACE] or keys[pygame.K_w] or keys[pygame.K_UP]) and self.on_ground:
+            self.vy = JUMP_SPEED
+            self.on_ground = False
+
+        self.vy = min(self.vy + GRAVITY * dt, MAX_FALL_SPEED)
+
+        self._move_x(self.vx * dt, platforms)
+        self._move_y(self.vy * dt, platforms)
+
+        self.rect.x = max(0, min(self.rect.x, level_width - self.rect.width))
+
+        if self.rect.top > level_height:
+            self.respawn()
+
+    def _move_x(self, dx, platforms):
+        self.rect.x += round(dx)
+        if dx == 0:
+            return
+        for plat in platforms:
+            if self.rect.colliderect(plat):
+                if dx > 0:
+                    self.rect.right = plat.left
+                elif dx < 0:
+                    self.rect.left = plat.right
+
+    def _move_y(self, dy, platforms):
+        self.rect.y += round(dy)
+        self.on_ground = False
+        if dy == 0:
+            return
+        for plat in platforms:
+            if self.rect.colliderect(plat):
+                if dy > 0:
+                    self.rect.bottom = plat.top
+                    self.on_ground = True
+                    self.vy = 0.0
+                elif dy < 0:
+                    self.rect.top = plat.bottom
+                    self.vy = 0.0
+
+    def draw(self, surface, camera_x):
+        sprite = self.sprite_flipped if self.facing_left else self.sprite
+        draw_rect = sprite.get_rect(center=(self.rect.centerx - camera_x, self.rect.centery))
+        surface.blit(sprite, draw_rect)
+
+
 class Level1State(BaseState):
+    LEVEL_WIDTH = 960
+    LEVEL_HEIGHT = VIRTUAL_HEIGHT
+    GROUND_Y = VIRTUAL_HEIGHT - 30
+    GROUND_HEIGHT = 30
+    TOTAL_HEARTS = 9
+
+    def __init__(self, game):
+        super().__init__(game)
+        self.font_hud = game.font_small
+        self.font_popup_title = game.font_medium
+        self.font_popup_text = game.font_small
+
+        # Земля с двумя пропастями + летающие платформы
+        ground = self.GROUND_Y
+        self.ground_rects = [
+            pygame.Rect(0, ground, 260, self.GROUND_HEIGHT),
+            pygame.Rect(300, ground, 220, self.GROUND_HEIGHT),
+            pygame.Rect(560, ground, self.LEVEL_WIDTH - 560, self.GROUND_HEIGHT),
+        ]
+        self.floating_rects = [
+            pygame.Rect(60, 200, 60, 12),
+            pygame.Rect(150, 165, 60, 12),
+            pygame.Rect(330, 205, 60, 12),
+            pygame.Rect(420, 170, 50, 12),
+            pygame.Rect(600, 200, 60, 12),
+            pygame.Rect(700, 165, 60, 12),
+            pygame.Rect(800, 200, 50, 12),
+            pygame.Rect(860, 165, 50, 12),
+        ]
+        self.platforms = self.ground_rects + self.floating_rects
+
+        heart_positions = [
+            (150, ground - 14),
+            (90, 186), (180, 151),
+            (360, 191), (445, 156),
+            (630, 186), (730, 151),
+            (825, 186), (885, 151),
+        ]
+        self.hearts = [Heart(x, y) for x, y in heart_positions]
+
+        self.finish_rect = pygame.Rect(self.LEVEL_WIDTH - 40, ground - 60, 30, 60)
+        self.level_complete = False
+        self.popup_time = 0.0
+
+        sprite = game_data.get("selected_sprite_raw")
+        if sprite is None:
+            sprite = load_sprite(SPRITE_YA, COLOR_FALLBACK_YA)
+            sprite = strip_white_background(sprite)
+
+        start_x, start_y = 20, ground - PLAYER_HEIGHT
+        self.player = Player(start_x, start_y, sprite)
+        self.camera_x = 0
+
+        popup_w, popup_h = 320, 150
+        self.popup_rect = pygame.Rect(
+            (VIRTUAL_WIDTH - popup_w) // 2, (VIRTUAL_HEIGHT - popup_h) // 2, popup_w, popup_h
+        )
+        btn_w, btn_h = 120, 26
+        self.next_button = Button(
+            rect=(self.popup_rect.centerx - btn_w // 2, self.popup_rect.bottom - btn_h - 14, btn_w, btn_h),
+            text="Дальше",
+            font=self.font_popup_text,
+        )
+
+    @property
+    def collected_count(self):
+        return sum(1 for h in self.hearts if h.collected)
+
+    def handle_event(self, event):
+        if not self.level_complete:
+            return
+
+        virtual_pos = self.game.get_virtual_mouse_pos()
+        if self.next_button.is_clicked(event, virtual_pos):
+            self.game.change_state("LEVEL_2")
+        elif event.type == pygame.KEYDOWN and event.key == pygame.K_SPACE:
+            self.game.change_state("LEVEL_2")
+
+    def update(self, dt):
+        if self.level_complete:
+            self.popup_time += dt
+            mouse_pos = self.game.get_virtual_mouse_pos()
+            self.next_button.update(mouse_pos)
+            return
+
+        keys = pygame.key.get_pressed()
+        self.player.update(dt, keys, self.platforms, self.LEVEL_WIDTH, self.LEVEL_HEIGHT)
+
+        for heart in self.hearts:
+            heart.update(dt)
+            if not heart.collected and self.player.rect.colliderect(heart.rect):
+                heart.collected = True
+
+        self.camera_x = self.player.rect.centerx - VIRTUAL_WIDTH // 2
+        self.camera_x = max(0, min(self.camera_x, self.LEVEL_WIDTH - VIRTUAL_WIDTH))
+
+        if self.collected_count >= self.TOTAL_HEARTS and self.player.rect.colliderect(self.finish_rect):
+            self.level_complete = True
+
+    def draw(self, surface):
+        surface.fill(COLOR_BG_LEVEL)
+
+        for rect in self.platforms:
+            self._draw_platform(surface, rect)
+
+        self._draw_finish(surface)
+
+        for heart in self.hearts:
+            heart.draw(surface, self.camera_x)
+
+        self.player.draw(surface, self.camera_x)
+
+        self._draw_hud(surface)
+
+        if self.level_complete:
+            self._draw_popup(surface)
+
+    def _draw_platform(self, surface, rect):
+        r = pygame.Rect(rect.x - self.camera_x, rect.y, rect.width, rect.height)
+        if r.right < 0 or r.left > VIRTUAL_WIDTH:
+            return
+        pygame.draw.rect(surface, (101, 67, 33), r)
+        grass = pygame.Rect(r.x, r.y, r.width, 4)
+        pygame.draw.rect(surface, (86, 168, 79), grass)
+
+    def _draw_finish(self, surface):
+        active = self.collected_count >= self.TOTAL_HEARTS
+        r = pygame.Rect(
+            self.finish_rect.x - self.camera_x, self.finish_rect.y,
+            self.finish_rect.width, self.finish_rect.height,
+        )
+        color = COLOR_YELLOW if active else (70, 70, 80)
+        pygame.draw.rect(surface, color, r)
+        pygame.draw.rect(surface, COLOR_WHITE, r, 2)
+
+    def _draw_hud(self, surface):
+        panel = pygame.Rect(6, 6, 130, 26)
+        panel_surf = pygame.Surface(panel.size, pygame.SRCALPHA)
+        panel_surf.fill((0, 0, 0, 140))
+        surface.blit(panel_surf, panel.topleft)
+
+        draw_pixel_heart(surface, (panel.x + 8, panel.y + 7), HEART_COLOR, pixel_size=2)
+
+        text = render_text_outlined(
+            self.font_hud, f"Собрано: {self.collected_count} / {self.TOTAL_HEARTS}", COLOR_WHITE
+        )
+        surface.blit(text, (panel.x + 28, panel.y + 5))
+
+    def _draw_popup(self, surface):
+        overlay = pygame.Surface((VIRTUAL_WIDTH, VIRTUAL_HEIGHT), pygame.SRCALPHA)
+        overlay.fill((0, 0, 0, 150))
+        surface.blit(overlay, (0, 0))
+
+        pygame.draw.rect(surface, (40, 40, 60), self.popup_rect)
+        pygame.draw.rect(surface, COLOR_WHITE, self.popup_rect, 2)
+
+        message = "Первый месяц за месяцем — и так уже 9! Уровень 1 пройден!"
+        lines = wrap_text(message, self.font_popup_text, self.popup_rect.width - 30)
+
+        y = self.popup_rect.y + 20
+        for line in lines:
+            line_surf = render_text_outlined(self.font_popup_text, line, COLOR_YELLOW)
+            line_rect = line_surf.get_rect(midtop=(self.popup_rect.centerx, y))
+            surface.blit(line_surf, line_rect)
+            y += line_surf.get_height() + 4
+
+        self.next_button.draw(surface)
+
+
+class Level2State(BaseState):
+    """Заглушка — сюда пойдёт следующий уровень."""
+
     def __init__(self, game):
         super().__init__(game)
         self.font_text = game.font_medium
@@ -274,14 +610,8 @@ class Level1State(BaseState):
 
     def draw(self, surface):
         surface.fill(COLOR_BG_LEVEL)
-
-        char_name = game_data["selected_char"] or "???"
-        text1 = render_text_outlined(self.font_text, "Уровень 1.", COLOR_WHITE)
-        text2 = render_text_outlined(self.font_text, f"Ты играешь за: {char_name}", COLOR_YELLOW)
-
-        surface.blit(text1, text1.get_rect(center=(VIRTUAL_WIDTH // 2, 90)))
-        surface.blit(text2, text2.get_rect(center=(VIRTUAL_WIDTH // 2, 120)))
-
+        text = render_text_outlined(self.font_text, "Уровень 2 (скоро)", COLOR_WHITE)
+        surface.blit(text, text.get_rect(center=(VIRTUAL_WIDTH // 2, 100)))
         self.menu_button.draw(surface)
 
 
@@ -307,6 +637,7 @@ class Game:
             "MENU": MenuState,
             "CHAR_SELECT": CharSelectState,
             "LEVEL_1": Level1State,
+            "LEVEL_2": Level2State,
         }
 
         self.current_state_name = None
