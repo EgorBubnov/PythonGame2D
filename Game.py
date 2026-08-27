@@ -591,7 +591,280 @@ class Level1State(BaseState):
         self.next_button.draw(surface)
 
 
+TILE_SIZE = 24
+GRID_W, GRID_H = 20, 11
+
+# 0 — проход, 1 — стена. Сгенерирован алгоритмом (recursive backtracker),
+# проверен на связность старт -> финиш; вручную дополнены проход к выходу.
+MAZE = [
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1],
+    [1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1],
+    [1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1],
+    [1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 0, 1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1],
+    [1, 0, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1],
+    [1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1],
+    [1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1],
+    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+]
+
+START_ROW, START_COL = 1, 1
+EXIT_ROW, EXIT_COL = 9, 19
+
+# Тупики лабиринта — сюда кладём записки-воспоминания
+NOTE_CELLS = [(1, 3), (5, 1), (5, 9), (9, 15)]
+NOTE_MESSAGES = [
+    "Записка 1: Наше первое свидание",
+    "Записка 2: Та самая поездка за ручку на такси",
+    "Записка 3: Первый поход в кино",
+    'Записка 4: Просмотр сериалов вместе "',
+]
+
+TOPDOWN_PLAYER_SIZE = 16
+TOPDOWN_SPEED = 90
+
+COLOR_MAZE_WALL = (58, 38, 34)
+COLOR_MAZE_WALL_BORDER = (34, 20, 18)
+COLOR_MAZE_FLOOR = (196, 168, 122)
+COLOR_MAZE_FLOOR_LINE = (176, 148, 104)
+COLOR_NOTE = (240, 210, 90)
+COLOR_CHEST = (170, 120, 50)
+COLOR_CHEST_LID = (230, 190, 80)
+
+
+class TopDownPlayer:
+    def __init__(self, x, y, sprite):
+        self.rect = pygame.Rect(x, y, TOPDOWN_PLAYER_SIZE, TOPDOWN_PLAYER_SIZE)
+        self.facing_left = False
+
+        fitted = scale_to_fit(sprite, PLAYER_VISUAL_SIZE)
+        self.sprite = fitted
+        self.sprite_flipped = pygame.transform.flip(fitted, True, False)
+
+    def update(self, dt, keys, wall_rects):
+        dx = dy = 0.0
+        if keys[pygame.K_LEFT] or keys[pygame.K_a]:
+            dx -= 1
+            self.facing_left = True
+        if keys[pygame.K_RIGHT] or keys[pygame.K_d]:
+            dx += 1
+            self.facing_left = False
+        if keys[pygame.K_UP] or keys[pygame.K_w]:
+            dy -= 1
+        if keys[pygame.K_DOWN] or keys[pygame.K_s]:
+            dy += 1
+
+        if dx and dy:
+            # нормализация — чтобы по диагонали не бежать быстрее, чем по прямой
+            dx *= 0.7071
+            dy *= 0.7071
+
+        self._move_axis(dx * TOPDOWN_SPEED * dt, 0, wall_rects)
+        self._move_axis(0, dy * TOPDOWN_SPEED * dt, wall_rects)
+
+    def _move_axis(self, dx, dy, wall_rects):
+        self.rect.x += round(dx)
+        self.rect.y += round(dy)
+        for wall in wall_rects:
+            if self.rect.colliderect(wall):
+                if dx > 0:
+                    self.rect.right = wall.left
+                elif dx < 0:
+                    self.rect.left = wall.right
+                if dy > 0:
+                    self.rect.bottom = wall.top
+                elif dy < 0:
+                    self.rect.top = wall.bottom
+
+    def draw(self, surface, offset):
+        sprite = self.sprite_flipped if self.facing_left else self.sprite
+        draw_rect = sprite.get_rect(
+            center=(self.rect.centerx + offset[0], self.rect.centery + offset[1])
+        )
+        surface.blit(sprite, draw_rect)
+
+
 class Level2State(BaseState):
+    """Уровень 2 — «Лабиринт воспоминаний», вид сверху."""
+
+    NOTE_BANNER_DURATION = 2.0
+
+    def __init__(self, game):
+        super().__init__(game)
+        self.font_hud = game.font_small
+        self.font_popup_text = game.font_small
+
+        maze_w = GRID_W * TILE_SIZE
+        maze_h = GRID_H * TILE_SIZE
+        self.offset_x = (VIRTUAL_WIDTH - maze_w) // 2
+        self.offset_y = (VIRTUAL_HEIGHT - maze_h) // 2
+
+        self.wall_rects = [
+            pygame.Rect(c * TILE_SIZE, r * TILE_SIZE, TILE_SIZE, TILE_SIZE)
+            for r, row in enumerate(MAZE)
+            for c, value in enumerate(row)
+            if value == 1
+        ]
+
+        self.notes = []
+        for (row, col), message in zip(NOTE_CELLS, NOTE_MESSAGES):
+            cx = col * TILE_SIZE + TILE_SIZE // 2
+            cy = row * TILE_SIZE + TILE_SIZE // 2
+            self.notes.append({"pos": (cx, cy), "message": message, "collected": False})
+
+        self.exit_rect = pygame.Rect(
+            EXIT_COL * TILE_SIZE, EXIT_ROW * TILE_SIZE, TILE_SIZE, TILE_SIZE
+        )
+
+        sprite = game_data.get("selected_sprite_raw")
+        if sprite is None:
+            sprite = load_sprite(SPRITE_YA, COLOR_FALLBACK_YA)
+            sprite = strip_white_background(sprite)
+
+        start_x = START_COL * TILE_SIZE + (TILE_SIZE - TOPDOWN_PLAYER_SIZE) // 2
+        start_y = START_ROW * TILE_SIZE + (TILE_SIZE - TOPDOWN_PLAYER_SIZE) // 2
+        self.player = TopDownPlayer(start_x, start_y, sprite)
+
+        self.banner_text = None
+        self.banner_timer = 0.0
+
+        self.level_complete = False
+
+        popup_w, popup_h = 340, 150
+        self.popup_rect = pygame.Rect(
+            (VIRTUAL_WIDTH - popup_w) // 2, (VIRTUAL_HEIGHT - popup_h) // 2, popup_w, popup_h
+        )
+        btn_w, btn_h = 120, 26
+        self.next_button = Button(
+            rect=(self.popup_rect.centerx - btn_w // 2, self.popup_rect.bottom - btn_h - 14, btn_w, btn_h),
+            text="Дальше",
+            font=self.font_popup_text,
+        )
+
+    def handle_event(self, event):
+        if not self.level_complete:
+            return
+
+        virtual_pos = self.game.get_virtual_mouse_pos()
+        if self.next_button.is_clicked(event, virtual_pos):
+            self.game.change_state("LEVEL_3")
+        elif event.type == pygame.KEYDOWN and event.key == pygame.K_SPACE:
+            self.game.change_state("LEVEL_3")
+
+    def update(self, dt):
+        if self.level_complete:
+            mouse_pos = self.game.get_virtual_mouse_pos()
+            self.next_button.update(mouse_pos)
+            return
+
+        keys = pygame.key.get_pressed()
+        self.player.update(dt, keys, self.wall_rects)
+
+        for note in self.notes:
+            if not note["collected"]:
+                note_rect = pygame.Rect(0, 0, TILE_SIZE, TILE_SIZE)
+                note_rect.center = note["pos"]
+                if self.player.rect.colliderect(note_rect):
+                    note["collected"] = True
+                    self.banner_text = note["message"]
+                    self.banner_timer = self.NOTE_BANNER_DURATION
+
+        if self.banner_timer > 0:
+            self.banner_timer -= dt
+
+        if self.player.rect.colliderect(self.exit_rect):
+            self.level_complete = True
+
+    def draw(self, surface):
+        surface.fill(COLOR_BG_LEVEL)
+
+        offset = (self.offset_x, self.offset_y)
+        self._draw_floor(surface, offset)
+        self._draw_walls(surface, offset)
+        self._draw_chest(surface, offset)
+
+        for note in self.notes:
+            if not note["collected"]:
+                self._draw_note(surface, note["pos"], offset)
+
+        self.player.draw(surface, offset)
+
+        if self.banner_timer > 0 and self.banner_text:
+            self._draw_note_banner(surface)
+
+        if self.level_complete:
+            self._draw_popup(surface)
+
+    def _draw_floor(self, surface, offset):
+        for r, row in enumerate(MAZE):
+            for c, value in enumerate(row):
+                if value == 0:
+                    rect = pygame.Rect(
+                        c * TILE_SIZE + offset[0], r * TILE_SIZE + offset[1], TILE_SIZE, TILE_SIZE
+                    )
+                    pygame.draw.rect(surface, COLOR_MAZE_FLOOR, rect)
+                    pygame.draw.rect(surface, COLOR_MAZE_FLOOR_LINE, rect, 1)
+
+    def _draw_walls(self, surface, offset):
+        for wall in self.wall_rects:
+            rect = wall.move(offset)
+            pygame.draw.rect(surface, COLOR_MAZE_WALL, rect)
+            pygame.draw.rect(surface, COLOR_MAZE_WALL_BORDER, rect, 2)
+
+    def _draw_chest(self, surface, offset):
+        rect = self.exit_rect.move(offset)
+        base = rect.inflate(-4, -6)
+        base.top = rect.top + 6
+        lid = pygame.Rect(base.x, rect.top, base.width, 8)
+
+        pygame.draw.rect(surface, COLOR_CHEST, base)
+        pygame.draw.rect(surface, COLOR_CHEST_LID, lid)
+        pygame.draw.rect(surface, COLOR_MAZE_WALL_BORDER, base, 1)
+        pygame.draw.rect(surface, COLOR_MAZE_WALL_BORDER, lid, 1)
+
+    def _draw_note(self, surface, pos, offset):
+        x = pos[0] + offset[0]
+        y = pos[1] + offset[1]
+        pygame.draw.rect(surface, COLOR_NOTE, (x - 5, y - 6, 10, 12))
+        pygame.draw.rect(surface, COLOR_MAZE_WALL_BORDER, (x - 5, y - 6, 10, 12), 1)
+        pygame.draw.line(surface, COLOR_MAZE_WALL_BORDER, (x - 3, y - 2), (x + 3, y - 2))
+        pygame.draw.line(surface, COLOR_MAZE_WALL_BORDER, (x - 3, y + 1), (x + 3, y + 1))
+
+    def _draw_note_banner(self, surface):
+        banner_h = 28
+        rect = pygame.Rect(20, VIRTUAL_HEIGHT - banner_h - 10, VIRTUAL_WIDTH - 40, banner_h)
+        panel = pygame.Surface(rect.size, pygame.SRCALPHA)
+        panel.fill((0, 0, 0, 170))
+        surface.blit(panel, rect.topleft)
+        pygame.draw.rect(surface, COLOR_NOTE, rect, 1)
+
+        text = render_text_outlined(self.font_hud, self.banner_text, COLOR_WHITE)
+        surface.blit(text, text.get_rect(center=rect.center))
+
+    def _draw_popup(self, surface):
+        overlay = pygame.Surface((VIRTUAL_WIDTH, VIRTUAL_HEIGHT), pygame.SRCALPHA)
+        overlay.fill((0, 0, 0, 150))
+        surface.blit(overlay, (0, 0))
+
+        pygame.draw.rect(surface, (40, 40, 60), self.popup_rect)
+        pygame.draw.rect(surface, COLOR_WHITE, self.popup_rect, 2)
+
+        message = "Ты успешно прошел через все лабиринты! Впереди главный сюрприз!"
+        lines = wrap_text(message, self.font_popup_text, self.popup_rect.width - 30)
+
+        y = self.popup_rect.y + 20
+        for line in lines:
+            line_surf = render_text_outlined(self.font_popup_text, line, COLOR_YELLOW)
+            line_rect = line_surf.get_rect(midtop=(self.popup_rect.centerx, y))
+            surface.blit(line_surf, line_rect)
+            y += line_surf.get_height() + 4
+
+        self.next_button.draw(surface)
+
+
+class Level3State(BaseState):
     """Заглушка — сюда пойдёт следующий уровень."""
 
     def __init__(self, game):
@@ -616,7 +889,7 @@ class Level2State(BaseState):
 
     def draw(self, surface):
         surface.fill(COLOR_BG_LEVEL)
-        text = render_text_outlined(self.font_text, "Уровень 2 (скоро)", COLOR_WHITE)
+        text = render_text_outlined(self.font_text, "Уровень 3 (скоро)", COLOR_WHITE)
         surface.blit(text, text.get_rect(center=(VIRTUAL_WIDTH // 2, 100)))
         self.menu_button.draw(surface)
 
@@ -644,6 +917,7 @@ class Game:
             "CHAR_SELECT": CharSelectState,
             "LEVEL_1": Level1State,
             "LEVEL_2": Level2State,
+            "LEVEL_3": Level3State,
         }
 
         self.current_state_name = None
