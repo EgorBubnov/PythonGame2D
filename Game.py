@@ -334,6 +334,10 @@ class Heart:
 
 
 PLAYER_WIDTH, PLAYER_HEIGHT = 16, 24
+# Хитбокс для физики остаётся маленьким для чёткого платформинга,
+# а спрайт рисуется крупнее и отдельно — иначе "она" из-за других
+# пропорций исходного PNG вписывалась в тот же бокс мельче, чем "он"
+PLAYER_VISUAL_SIZE = (30, 30)
 MOVE_SPEED = 100
 GRAVITY = 650
 JUMP_SPEED = -230
@@ -350,7 +354,7 @@ class Player:
         self.on_ground = False
         self.facing_left = False
 
-        fitted = scale_to_fit(sprite, (PLAYER_WIDTH, PLAYER_HEIGHT))
+        fitted = scale_to_fit(sprite, PLAYER_VISUAL_SIZE)
         self.sprite = fitted
         self.sprite_flipped = pygame.transform.flip(fitted, True, False)
 
@@ -411,7 +415,9 @@ class Player:
 
     def draw(self, surface, camera_x):
         sprite = self.sprite_flipped if self.facing_left else self.sprite
-        draw_rect = sprite.get_rect(center=(self.rect.centerx - camera_x, self.rect.centery))
+        draw_rect = sprite.get_rect(
+            midbottom=(self.rect.centerx - camera_x, self.rect.bottom)
+        )
         surface.blit(sprite, draw_rect)
 
 
